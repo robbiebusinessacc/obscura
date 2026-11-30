@@ -1987,6 +1987,12 @@ impl Page {
             .await
     }
     fn init_js(&mut self) {
+        self.init_js_with(None);
+    }
+
+    /// `init_js` with a runtime the caller already created for this document's
+    /// URL, so that creating it could overlap other work.
+    fn init_js_with(&mut self, runtime: Option<ObscuraJsRuntime>) {
         let incomplete = self.dom.as_ref().is_some_and(DomTree::is_document_incomplete);
         // init_js is also the new-document path.  Only resume_js explicitly
         // takes these IDs out before entering here and restores them after the
@@ -2013,10 +2019,10 @@ impl Page {
         // and op_fetch_url so dynamic imports and JS fetch() honour the
         // configured upstream proxy (#139). When proxy_url is None this is
         // equivalent to with_base_url() (direct connection).
-        let mut rt = ObscuraJsRuntime::with_base_url_and_proxy(
+        let mut rt = runtime.unwrap_or_else(|| ObscuraJsRuntime::with_base_url_and_proxy(
             &self.url_string(),
             self.context.proxy_url.clone(),
-        );
+        ));
         rt.set_watchdog_scope(&self.id);
         rt.set_url(&self.url_string());
         rt.set_encoding(&self.encoding);
@@ -3939,10 +3945,24 @@ impl Page {
         // would otherwise be parsed as an element and its contents dropped
         // from textContent (#1231). Chrome wraps the decoded text in a
         // single <pre> instead.
-        let (dom, document_content_type) = match plain_text_document_type(response.content_type())
-        {
+        let plain_text_type = plain_text_document_type(response.content_type());
+        let html_type = base_content_type(response.content_type()).unwrap_or_default();
+        let document_url =
+            if response.redirected_from.is_empty() { url.clone() } else { response.url.clone() };
+        // Parsing the document and creating its JavaScript runtime each take
+        // milliseconds and neither needs the other, so parse on a blocking
+        // thread while this one builds the runtime.
+        let parsing = tokio::task::spawn_blocking(move || match plain_text_type {
             Some(mime) => (parse_plain_text_document(&body_text), mime),
-            None => (parse_html(&body_text), base_content_type(response.content_type()).unwrap_or_default()),
+            None => (parse_html(&body_text), html_type),
+        });
+        let runtime = ObscuraJsRuntime::with_base_url_and_proxy(
+            document_url.as_str(),
+            self.context.proxy_url.clone(),
+        );
+        let (dom, document_content_type) = match parsing.await {
+            Ok(parsed) => parsed,
+            Err(error) => std::panic::resume_unwind(error.into_panic()),
         };
         self.content_type = document_content_type;
 
@@ -3953,10 +3973,10 @@ impl Page {
             .map(|title_id| dom.text_content(title_id))
             .unwrap_or_default();
 
-        self.url = Some(if response.redirected_from.is_empty() { url.clone() } else { response.url.clone() });
+        self.url = Some(document_url);
         self.referrer = referrer.to_string();
         self.dom = Some(dom);
-        self.init_js();
+        self.init_js_with(Some(runtime));
         let author_stylesheets = self.fetch_stylesheets().await;
 
         // Install fetched CSS in native DOM state. Cross-origin bytes must not

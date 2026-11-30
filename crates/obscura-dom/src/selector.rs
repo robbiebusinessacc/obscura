@@ -53,12 +53,17 @@ impl ToCss for CssString {
 
 impl PrecomputedHash for CssString {
     fn precomputed_hash(&self) -> u32 {
-        let mut h: u32 = 5381;
-        for b in self.0.as_bytes() {
-            h = h.wrapping_mul(33).wrapping_add(*b as u32);
-        }
-        h
+        css_string_hash(&self.0)
     }
+}
+
+/// `CssString::precomputed_hash` for a borrowed string.
+fn css_string_hash(value: &str) -> u32 {
+    let mut h: u32 = 5381;
+    for b in value.as_bytes() {
+        h = h.wrapping_mul(33).wrapping_add(*b as u32);
+    }
+    h
 }
 
 impl Default for CssString {
@@ -1015,15 +1020,18 @@ impl Matcher {
 /// the filter holds exactly the hashes of the current node's ancestor chain.
 struct AncestorFilter {
     filter: Box<selectors::bloom::BloomFilter>,
-    /// Hashes pushed per tree-depth level, so `pop` knows what to remove.
-    levels: Vec<Vec<u32>>,
+    /// Hashes pushed for every level, in push order, so `pop` knows what to
+    /// remove. `level_starts[depth]` is where that level's hashes begin.
+    hashes: Vec<u32>,
+    level_starts: Vec<usize>,
 }
 
 impl AncestorFilter {
     fn new() -> Self {
         AncestorFilter {
             filter: Box::default(),
-            levels: Vec::new(),
+            hashes: Vec::new(),
+            level_starts: Vec::new(),
         }
     }
 
@@ -1032,38 +1040,26 @@ impl AncestorFilter {
     }
 
     fn push(&mut self, tree: &DomTree, nid: NodeId) {
-        let mut hashes = Vec::new();
+        self.level_starts.push(self.hashes.len());
+        let (hashes, filter) = (&mut self.hashes, &mut self.filter);
         tree.with_node(nid, |node| {
             if let Some(elem) = node.as_element() {
-                push_hash(
-                    &mut hashes,
-                    &mut self.filter,
-                    CssLocalName(elem.local.clone()).precomputed_hash(),
-                );
+                push_hash(hashes, filter, elem.local.precomputed_hash());
                 if let Some(id) = node.get_attribute("id") {
-                    push_hash(
-                        &mut hashes,
-                        &mut self.filter,
-                        CssString(id.to_string()).precomputed_hash(),
-                    );
+                    push_hash(hashes, filter, css_string_hash(id));
                 }
                 if let Some(class) = node.get_attribute("class") {
                     for c in class.split_whitespace() {
-                        push_hash(
-                            &mut hashes,
-                            &mut self.filter,
-                            CssString(c.to_string()).precomputed_hash(),
-                        );
+                        push_hash(hashes, filter, css_string_hash(c));
                     }
                 }
             }
         });
-        self.levels.push(hashes);
     }
 
     fn pop(&mut self) {
-        if let Some(hashes) = self.levels.pop() {
-            for h in hashes {
+        if let Some(start) = self.level_starts.pop() {
+            for h in self.hashes.drain(start..) {
                 self.filter.remove_hash(h);
             }
         }

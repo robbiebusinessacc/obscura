@@ -4632,6 +4632,11 @@ pub struct NonGeometricStyleCache {
     custom_properties: HashMap<NodeId, std::rc::Rc<HashMap<String, String>>>,
     ancestors: HashMap<NodeId, (Option<f32>, bool, bool, bool)>,
     path: Vec<NodeId>,
+    /// Selector matcher holding the ancestor chain in `matcher_path`. A tree
+    /// walk resolves neighbours one after another; keeping the chain avoids
+    /// pushing every ancestor again for each of them.
+    matcher: obscura_dom::selector::Matcher,
+    matcher_path: Vec<NodeId>,
 }
 
 #[cfg(feature = "paint")]
@@ -4662,7 +4667,7 @@ impl NonGeometricStyleCache {
         Self {
             has_container_queries: sheet.has_container_queries(), sheet, viewport, quirks,
             styles: HashMap::new(), custom_properties: HashMap::new(), ancestors: HashMap::new(),
-            path: Vec::new(),
+            path: Vec::new(), matcher: tree.matcher(), matcher_path: Vec::new(),
         }
     }
 
@@ -4694,7 +4699,25 @@ impl NonGeometricStyleCache {
             self.custom_properties.remove(&previous);
         }
         self.path.extend_from_slice(&path[common..]);
-        let mut matcher = tree.matcher();
+        // Leave `matcher` holding exactly the first `depth` pushed ancestors,
+        // then `node` after them.
+        fn push_at(
+            matcher: &mut obscura_dom::selector::Matcher, pushed: &mut Vec<NodeId>,
+            tree: &DomTree, depth: usize, node: Option<NodeId>,
+        ) {
+            if node.is_some() && pushed.get(depth).copied() == node {
+                return;
+            }
+            while pushed.len() > depth {
+                pushed.pop();
+                matcher.pop_ancestor();
+            }
+            if let Some(node) = node {
+                matcher.push_ancestor(tree, node);
+                pushed.push(node);
+            }
+        }
+        let mut depth = 0;
         let mut props = std::rc::Rc::new(HashMap::new());
         let mut cell_padding = None;
         let mut dark = false;
@@ -4720,11 +4743,13 @@ impl NonGeometricStyleCache {
                 pointer_events = style.pointer_events_none.unwrap_or(false);
                 visibility_hidden = style.computed_visibility_hidden;
                 root = false;
-                matcher.push_ancestor(tree, node);
+                push_at(&mut self.matcher, &mut self.matcher_path, tree, depth, Some(node));
+                depth += 1;
                 continue;
             }
+            push_at(&mut self.matcher, &mut self.matcher_path, tree, depth, None);
             let (next_props, next_padding, next_dark, element) = cascade_node_style(
-                tree, node, &self.sheet, &self.sheet, &shadow_sheets, &mut matcher,
+                tree, node, &self.sheet, &self.sheet, &shadow_sheets, &mut self.matcher,
                 &mut self.styles, &mut self.custom_properties, &props, &mut None, self.quirks,
                 self.viewport, crate::AnimationSample::default(), &mut timeline,
                 cell_padding, dark, None, ancestor_display_none,
@@ -4733,7 +4758,8 @@ impl NonGeometricStyleCache {
             cell_padding = next_padding;
             dark = next_dark;
             if !element { continue; }
-            matcher.push_ancestor(tree, node);
+            push_at(&mut self.matcher, &mut self.matcher_path, tree, depth, Some(node));
+            depth += 1;
             let style = self.styles.get_mut(&node)?;
             // Native-control normalization hides this input even against
             // author display declarations; no intrinsic geometry is needed.
